@@ -1,0 +1,148 @@
+# 溯遊 × Hexo：推到原始碼分支就自動建置並更新網站。
+#
+# 放法：把這個檔案存進你網站 repo 的原始碼分支（例如 dev），路徑 .github/workflows/hexo-pages.yml，
+# 再依 docs/github-app-setup.md 第 6 節確認 Actions 的權限。第一次推上去之後，之後不論是你自己寫文章、
+# 還是溯遊發佈一篇圖文，只要推到 dev，約一兩分鐘網站就會更新，不必再在電腦上執行 hexo deploy。
+#
+# 做的事分兩個 job，建置與部署彼此隔開：
+#   build   只有讀取權限（contents: read），而且 checkout 不把 token 留在 .git/config。
+#           取出 dev（含主題的 git submodule）→ 安裝 Node 與 package-lock.json 裡的依賴（npm ci）→ npx hexo generate
+#           → 把 public/ 當成 artifact 交出去。npm 套件、Hexo 外掛、主題的程式碼只在這個 job 裡跑，拿不到可寫入的 token。
+#   deploy  有寫入權限（contents: write），但只做三件事：取出 Pages 分支、下載 build 交出來的 public/、換進去並推上去。
+#           不安裝也不執行任何 npm／Hexo 程式碼。public/ 是不受信任的輸入：複製之前，裡面只要有任何叫 .git 的檔案或目錄，
+#           或任何符號連結（symlink），就整個拒絕——否則建置時被塞進去的 .git/config（例如 core.fsmonitor）
+#           會在 deploy 的 git add 時被執行，讀到 deploy 的憑證。保留 Pages 分支上原有的 CNAME（自訂網域），
+#           而且 public/ 裡的 CNAME 不會蓋掉它。
+#
+# 要改的只有下面兩處標了「改這裡」的地方；其餘不用動。
+#
+# 每個 action 都釘在 40 位的 commit SHA（註解寫的是對應的版本；2026-12-27 從各 repo 的官方 release 查得，
+# 標籤指到的 commit 見下表），不會因為上游搬動標籤而悄悄換內容。要升級時：到該 repo 的 Releases 看新版，
+# 查那個標籤指向的 commit SHA，連同註解一起換掉，不要改回 @v7 這種標籤。
+#   actions/checkout           v7.0.1  3d3c42e5aac5ba805825da76410c181273ba90b1  https://github.com/actions/checkout/releases/tag/v7.0.1
+#   actions/setup-node         v7.2.0  8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  https://github.com/actions/setup-node/releases/tag/v7.2.0
+#   actions/upload-artifact    v7.0.2  cf430e030ddbb5b0abf93d22962f4752f3646cd9  https://github.com/actions/upload-artifact/releases/tag/v7.0.2
+#   actions/download-artifact  v8.0.2  9000827ccba6bdab643e8b6fd33ac0654aef8333  https://github.com/actions/download-artifact/releases/tag/v8.0.2
+
+name: Hexo to master
+
+on:
+  push:
+    branches: [dev]        # 改這裡：你的 Hexo 原始碼分支
+  workflow_dispatch:
+
+# 預設什麼權限都沒有；每個 job 自己列出需要的
+permissions: {}
+
+# 一次只跑一個；後面的等前面的跑完，不會互相蓋掉
+concurrency:
+  group: hexo-pages
+  cancel-in-progress: false
+
+env:
+  PAGES_BRANCH: master     # 改這裡：GitHub Pages 的來源分支（Settings → Pages 裡看到的那個）
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      # Pages 分支不能和觸發的分支是同一個：否則部署會把原始碼整個換成 public/。兩個 job 都檢查，build 先擋可以少跑一輪。
+      - name: Refuse to build into the branch that holds the source
+        run: |
+          test -n "$PAGES_BRANCH"
+          test "$PAGES_BRANCH" != "$GITHUB_REF_NAME"
+
+      - name: Check out the source branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Generate the site
+        run: npx hexo generate
+
+      - name: Check the site was built
+        run: test -f public/index.html
+
+      - name: Hand over public/
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: hexo-public
+          # 縱深防禦：不把任何 .git 交出去（deploy 另外會拒絕）。要上傳 .nojekyll 這類隱藏檔，所以仍開 include-hidden-files。
+          path: |
+            public/
+            !public/.git
+            !public/.git/**
+            !public/**/.git
+            !public/**/.git/**
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 1
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write      # 只有這個 job 有：把建置結果推到 Pages 分支
+    steps:
+      - name: Refuse to overwrite the branch that holds the source
+        run: |
+          test -n "$PAGES_BRANCH"
+          test "$PAGES_BRANCH" != "$GITHUB_REF_NAME"
+
+      # actions/checkout v7 把 token 放在 $RUNNER_TEMP 的 git-credentials 檔，由 site/.git/config 的 includeIf 引用，不放進網址；
+      # 這個 job 不跑任何 npm／Hexo 程式碼。
+      - name: Check out the Pages branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.PAGES_BRANCH }}
+          path: site
+          fetch-depth: 1
+
+      - name: Download the built site
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: hexo-public
+          path: public
+
+      - name: Publish public/ to the Pages branch
+        run: |
+          set -euo pipefail
+          test -f public/index.html
+          # public/ 來自會執行不受信任程式碼的 build：拒絕任何 .git 與符號連結，不然它能在 site/ 裡放一份 git 設定，
+          # 讓下面的 git add 去執行它。括號必要：沒有括號時 -print 只套用在最後一個條件上。
+          bad="$(find public \( -name .git -o -type l \) -print)"
+          if [ -n "$bad" ]; then
+            echo "::error::The built site contains .git or symlinks; refusing to publish:"
+            printf '%s\n' "$bad"
+            exit 1
+          fi
+          # 清掉 Pages 分支上舊的內容，只留 .git 和 CNAME（自訂網域），再放進新建置的 public/
+          find site -mindepth 1 -maxdepth 1 ! -name .git ! -name CNAME -exec rm -rf {} +
+          # Pages 分支上已有的 CNAME 優先：public/ 裡的 CNAME 不會蓋掉它（沒有的話才採用 public/ 的）。
+          if [ -f site/CNAME ]; then cp site/CNAME "$RUNNER_TEMP/CNAME.keep"; fi
+          cp -R public/. site/
+          if [ -f "$RUNNER_TEMP/CNAME.keep" ]; then cp "$RUNNER_TEMP/CNAME.keep" site/CNAME; fi
+          cd site
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "Nothing changed; the site is already up to date."
+            exit 0
+          fi
+          git commit -m "Deploy ${GITHUB_SHA::7} from ${GITHUB_REF_NAME}"
+          git push origin "HEAD:refs/heads/${PAGES_BRANCH}"
