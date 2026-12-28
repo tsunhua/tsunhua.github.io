@@ -339,7 +339,6 @@ body {
 }
 #header-inner {
   position: relative;
-  overflow: hidden;
 }
 #banner {
   position: absolute;
@@ -576,15 +575,17 @@ body {
 }
 #main-nav .submenu {
   display: none;
+  position: absolute;
   top: 100%;
   left: 0;
   background-color: #fff;
   border: 1px solid #ccc;
   border-radius: 4px;
-  margin-top: 16px;
+  margin-top: -2px;
   min-width: 200px;
   -webkit-box-shadow: 0 2px 8px rgba(0,0,0,0.15);
   box-shadow: 0 2px 8px rgba(0,0,0,0.15);
+  z-index: 1000;
 }
 #main-nav .submenu a {
   display: block;
@@ -1285,6 +1286,9 @@ a.article-title:hover {
 .article-entry .gist .gist-file .gist-data .line-numbers {
   color: #666;
   font-size: 0.85em;
+}
+.article-entry em {
+  color: #5dbb63;
 }
 .article-entry img {
   max-height: 400px;
